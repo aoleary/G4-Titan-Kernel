@@ -158,8 +158,11 @@ static unsigned int get_next_freq(struct cpufreq_policy *policy,
 
 	if (sg_policy->tunables->target_load_shift) {
 		unsigned int shift = sg_policy->tunables->target_load_shift;
-		if (shift > 20)
-			shift = 20;
+
+		/* Limit schedutil frequency inflation. */
+		if (shift > 2)
+			shift = 2;
+
 		target_freq = target_freq + (target_freq >> shift);
 	}
 
@@ -179,7 +182,8 @@ static unsigned int get_next_freq(struct cpufreq_policy *policy,
 	}
 
 	
-	if (sg_policy->tunables->boost_pct) {
+	if (sg_policy->tunables->boost_pct &&
+	    util > (max * 80 / 100)) {
 		boosted_freq = target_freq +
 			mult_frac(target_freq, sg_policy->tunables->boost_pct, 100);
 		if (boosted_freq > policy->cpuinfo.max_freq)
@@ -232,12 +236,19 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	 * Do not reduce the frequency if the CPU has not been idle
 	 * recently, as the reduction is likely to be premature then.
 	 */
-	if (busy && next_f < sg_policy->next_freq &&
-		   sg_policy->next_freq != UINT_MAX)
-		next_f = sg_policy->next_freq;
-	else
-		next_f = util == ULONG_MAX ? policy->cpuinfo.max_freq :
+	{
+		unsigned int raw_freq;
+
+		raw_freq = util == ULONG_MAX ? policy->cpuinfo.max_freq :
 				get_next_freq(policy, util, max);
+
+		if (busy &&
+		    sg_policy->next_freq != UINT_MAX &&
+		    raw_freq < sg_policy->next_freq)
+			next_f = sg_policy->next_freq;
+		else
+			next_f = raw_freq;
+	}
 
 	sugov_update_commit(sg_policy, time, next_f);
 }
