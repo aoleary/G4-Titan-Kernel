@@ -22,6 +22,8 @@
 #include <linux/mm.h>
 #include <linux/msm_adreno_devfreq.h>
 #include <linux/state_notifier.h>
+#include <linux/jiffies.h>
+#include <linux/mutex.h>
 #include <asm/cacheflush.h>
 #include <soc/qcom/scm.h>
 #include "governor.h"
@@ -84,13 +86,36 @@ static struct workqueue_struct *workqueue;
 static struct devfreq *tz_devfreq_g;
 static struct work_struct boost_work;
 static struct delayed_work unboost_work;
+static DEFINE_SPINLOCK(gpu_ib_lock);
+static DEFINE_MUTEX(gpu_ib_mutex);
+static bool gpu_ib_enabled;
 static bool gpu_boost_running;
-
-static unsigned long boost_freq;
+static unsigned long gpu_ib_expires;
+static unsigned long gpu_ib_saved_min;
+/* A percentage of the maximum supported frequency; zero disables boosting. */
+static unsigned long boost_freq = 70;
 module_param(boost_freq, ulong, 0644);
-
-static unsigned long boost_duration;
+/* Duration in milliseconds; zero disables boosting. */
+static unsigned long boost_duration = 80;
 module_param(boost_duration, ulong, 0644);
+
+static unsigned long gpu_input_boost_freq(struct devfreq *df)
+{
+	unsigned long target, selected = 0;
+	unsigned long percent = min(boost_freq, 100UL);
+	int i;
+
+	/* Divide first to avoid overflow on 32-bit kernels. */
+	target = (df->max_freq / 100) * percent +
+		((df->max_freq % 100) * percent) / 100;
+	for (i = 0; i < df->profile->max_state; i++) {
+		unsigned long f = df->profile->freq_table[i];
+
+		if (f >= target && (!selected || f < selected))
+			selected = f;
+	}
+	return selected ? selected : df->max_freq;
+}
 
 /*
  * Returns GPU suspend time in millisecond.
@@ -121,7 +146,8 @@ static ssize_t gpu_load_show(struct device *dev,
 	 * with the client sampling duration.
 	 */
 	spin_lock(&sample_lock);
-	sysfs_busy_perc = (acc_relative_busy * 100) / acc_total;
+	sysfs_busy_perc = acc_total ?
+		(acc_relative_busy * 100) / acc_total : 0;
 
 	/* Reset the parameters */
 	acc_total = 0;
@@ -519,19 +545,24 @@ static int tz_suspend(struct devfreq *devfreq)
 static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 {
 	int result;
-	
-	if (!tz_devfreq_g)
-		tz_devfreq_g = devfreq;
+	unsigned long flags;
+	struct msm_adreno_extended_profile *gpu_profile;
 
-	struct msm_adreno_extended_profile *gpu_profile = container_of(
-					(devfreq->profile),
-					struct msm_adreno_extended_profile,
-					profile);
 	BUG_ON(devfreq == NULL);
+
+	gpu_profile = container_of(devfreq->profile,
+				  struct msm_adreno_extended_profile,
+				  profile);
 
 	switch (event) {
 	case DEVFREQ_GOV_START:
 		result = tz_start(devfreq);
+		if (!result) {
+			spin_lock_irqsave(&gpu_ib_lock, flags);
+			tz_devfreq_g = devfreq;
+			gpu_ib_enabled = true;
+			spin_unlock_irqrestore(&gpu_ib_lock, flags);
+		}
 		break;
 
 	case DEVFREQ_GOV_STOP:
@@ -539,9 +570,20 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		if (partner_gpu_profile && partner_gpu_profile->bus_devfreq)
 			queue_work(workqueue,
 				&gpu_profile->partner_stop_event_ws);
-	        cancel_work_sync(&boost_work);
+			spin_lock_irqsave(&gpu_ib_lock, flags);
+		gpu_ib_enabled = false;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
+		cancel_work_sync(&boost_work);
 		cancel_delayed_work_sync(&unboost_work);
+		mutex_lock(&gpu_ib_mutex);
+		if (gpu_boost_running) {
+			devfreq->min_freq = gpu_ib_saved_min;
+			gpu_boost_running = false;
+		}
+		mutex_unlock(&gpu_ib_mutex);
+		spin_lock_irqsave(&gpu_ib_lock, flags);
 		tz_devfreq_g = NULL;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		spin_lock(&suspend_lock);
 		suspend_start = 0;
 		spin_unlock(&suspend_lock);
@@ -549,6 +591,17 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		break;
 
 	case DEVFREQ_GOV_SUSPEND:
+		spin_lock_irqsave(&gpu_ib_lock, flags);
+		gpu_ib_enabled = false;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
+		cancel_work_sync(&boost_work);
+		cancel_delayed_work_sync(&unboost_work);
+		mutex_lock(&gpu_ib_mutex);
+		if (gpu_boost_running) {
+			devfreq->min_freq = gpu_ib_saved_min;
+			gpu_boost_running = false;
+		}
+		mutex_unlock(&gpu_ib_mutex);
 		result = tz_suspend(devfreq);
 		if (!result) {
 			spin_lock(&suspend_lock);
@@ -562,6 +615,9 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		spin_lock(&suspend_lock);
 		suspend_time += suspend_time_ms();
 		suspended = false;
+		spin_lock_irqsave(&gpu_ib_lock, flags);
+		gpu_ib_enabled = true;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		/* Reset the suspend_start when gpu resumes */
 		suspend_start = 0;
 		spin_unlock(&suspend_lock);
@@ -644,56 +700,79 @@ static void gpu_update_devfreq(struct devfreq *devfreq)
 
 static void gpu_boost_worker(struct work_struct *work)
 {
-	struct devfreq *devfreq = tz_devfreq_g;
+	struct devfreq *df;
+	unsigned long flags, delay, target;
 
-	devfreq->min_freq = boost_freq;
+	mutex_lock(&gpu_ib_mutex);
+	spin_lock_irqsave(&gpu_ib_lock, flags);
+	df = gpu_ib_enabled ? tz_devfreq_g : NULL;
+	spin_unlock_irqrestore(&gpu_ib_lock, flags);
+	if (!df)
+		goto out;
 
-	gpu_update_devfreq(devfreq);
+	target = gpu_input_boost_freq(df);
+	if (!gpu_boost_running) {
+		gpu_ib_saved_min = df->min_freq;
+		gpu_boost_running = true;
+	}
+	/* Never lower an existing minimum frequency constraint. */
+	df->min_freq = max(gpu_ib_saved_min, target);
+	gpu_update_devfreq(df);
 
-	schedule_delayed_work(&unboost_work, msecs_to_jiffies(boost_duration));
+	spin_lock_irqsave(&gpu_ib_lock, flags);
+	delay = time_after(gpu_ib_expires, jiffies) ?
+		gpu_ib_expires - jiffies : 1;
+	spin_unlock_irqrestore(&gpu_ib_lock, flags);
+	mod_delayed_work(system_highpri_wq, &unboost_work, delay);
+out:
+	mutex_unlock(&gpu_ib_mutex);
 }
 
 static void gpu_unboost_worker(struct work_struct *work)
 {
-	struct devfreq *devfreq = tz_devfreq_g;
+	struct devfreq *df;
+	unsigned long flags, delay;
 
-	/* Use lowest frequency */
-	devfreq->min_freq =
-		devfreq->profile->freq_table[devfreq->profile->max_state - 1];
-
-	gpu_update_devfreq(devfreq);
-
-	gpu_boost_running = false;
+	mutex_lock(&gpu_ib_mutex);
+	spin_lock_irqsave(&gpu_ib_lock, flags);
+	df = tz_devfreq_g;
+	if (gpu_ib_enabled && time_before(jiffies, gpu_ib_expires)) {
+		delay = gpu_ib_expires - jiffies;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
+		mod_delayed_work(system_highpri_wq, &unboost_work, delay);
+		goto out;
+	}
+	spin_unlock_irqrestore(&gpu_ib_lock, flags);
+	if (df && gpu_boost_running) {
+		df->min_freq = gpu_ib_saved_min;
+		gpu_update_devfreq(df);
+		gpu_boost_running = false;
+	}
+out:
+	mutex_unlock(&gpu_ib_mutex);
 }
 
 static void gpu_ib_input_event(struct input_handle *handle,
 		unsigned int type, unsigned int code, int value)
 {
-	bool suspended;
+	unsigned long flags, duration;
 
-	if (!boost_freq || !boost_duration)
+	if (type != EV_ABS ||
+	    (code != ABS_MT_POSITION_X && code != ABS_MT_POSITION_Y))
+		return;
+	if (!READ_ONCE(boost_freq) || !READ_ONCE(boost_duration))
+		return;
+	if (READ_ONCE(suspended) || READ_ONCE(state_suspended))
 		return;
 
-	if (!tz_devfreq_g)
-		return;
-
-	spin_lock(&suspend_lock);
-	suspended = suspend_start;
-	spin_unlock(&suspend_lock);
-
-	if (suspended)
-		return;
-
-	if (gpu_boost_running) {
-		if (cancel_delayed_work_sync(&unboost_work)) {
-			schedule_delayed_work(&unboost_work,
-				msecs_to_jiffies(boost_duration));
-			return;
-		}
+	duration = min(READ_ONCE(boost_duration), 1000UL);
+	spin_lock_irqsave(&gpu_ib_lock, flags);
+	if (gpu_ib_enabled && tz_devfreq_g) {
+		gpu_ib_expires = jiffies + max(1UL, msecs_to_jiffies(duration));
+		/* Queue under the lock so STOP cannot miss a new work item. */
+		queue_work(system_highpri_wq, &boost_work);
 	}
-
-	gpu_boost_running = true;
-	queue_work(system_highpri_wq, &boost_work);
+	spin_unlock_irqrestore(&gpu_ib_lock, flags);
 }
 
 static int gpu_ib_input_connect(struct input_handler *handler,
@@ -735,7 +814,6 @@ static void gpu_ib_input_disconnect(struct input_handle *handle)
 }
 
 static const struct input_device_id gpu_ib_ids[] = {
-	/* multi-touch touchscreen */
 	{
 		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
 			INPUT_DEVICE_ID_MATCH_ABSBIT,
@@ -743,19 +821,6 @@ static const struct input_device_id gpu_ib_ids[] = {
 		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
 			BIT_MASK(ABS_MT_POSITION_X) |
 			BIT_MASK(ABS_MT_POSITION_Y) },
-	},
-	/* touchpad */
-	{
-		.flags = INPUT_DEVICE_ID_MATCH_KEYBIT |
-			INPUT_DEVICE_ID_MATCH_ABSBIT,
-		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
-		.absbit = { [BIT_WORD(ABS_X)] =
-			BIT_MASK(ABS_X) | BIT_MASK(ABS_Y) },
-	},
-	/* Keypad */
-	{
-		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
-		.evbit = { BIT_MASK(EV_KEY) },
 	},
 	{ },
 };
@@ -768,26 +833,34 @@ static struct input_handler gpu_ib_input_handler = {
 	.id_table	= gpu_ib_ids,
 };
 
-static void gpu_ib_init(void)
+static int gpu_ib_init(void)
 {
-	int ret;
-
 	INIT_WORK(&boost_work, gpu_boost_worker);
 	INIT_DELAYED_WORK(&unboost_work, gpu_unboost_worker);
-
-	ret = input_register_handler(&gpu_ib_input_handler);
-	if (ret)
-		pr_err(TAG "failed to register input handler\n");
+	return input_register_handler(&gpu_ib_input_handler);
 }
 
 static int __init msm_adreno_tz_init(void)
 {
+	int ret;
+
 	workqueue = create_freezable_workqueue("governor_msm_adreno_tz_wq");
-	if (workqueue == NULL)
+	if (!workqueue)
 		return -ENOMEM;
 
-	return devfreq_add_governor(&msm_adreno_tz);
-	gpu_ib_init();
+	ret = gpu_ib_init();
+	if (ret)
+		goto err_workqueue;
+	ret = devfreq_add_governor(&msm_adreno_tz);
+	if (ret)
+		goto err_input;
+	return 0;
+
+err_input:
+	input_unregister_handler(&gpu_ib_input_handler);
+err_workqueue:
+	destroy_workqueue(workqueue);
+	return ret;
 }
 subsys_initcall(msm_adreno_tz_init);
 
@@ -797,8 +870,13 @@ static void __exit msm_adreno_tz_exit(void)
 	if (ret)
 		pr_err(TAG "failed to remove governor %d\n", ret);
 
-	if (workqueue != NULL)
-		destroy_workqueue(workqueue);
+	if (!ret) {
+		input_unregister_handler(&gpu_ib_input_handler);
+		cancel_work_sync(&boost_work);
+		cancel_delayed_work_sync(&unboost_work);
+		if (workqueue)
+			destroy_workqueue(workqueue);
+	}
 }
 
 module_exit(msm_adreno_tz_exit);
