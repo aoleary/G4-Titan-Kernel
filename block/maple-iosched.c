@@ -6,10 +6,20 @@
  *           (C) 2012 Brandon Berhent <bbedward@gmail.com
  *           (C) 2012 Miguel Boton <mboton@gmail.com>
  *
- * Maple uses a first come first serve style algorithm with seperated read/write
- * handling to allow for read biases. By prioritizing reads, simple tasks should improve
- * in performance. Maple also uses hooks for the powersuspend driver to increase
- * expirations when power is suspended to decrease workload.
+ * Maple is a FIFO scheduler with separate read / sync-write / async-write
+ * queues, tuned for interactive (UI) workloads on flash storage:
+ *
+ *  - Reads are always served first. Every read is "sync" in the block
+ *    layer, so one read queue is all that is needed.
+ *  - Writes are split into sync writes (fsync, journal, metadata) and async
+ *    writes (background writeback). Sync writes are served first, because
+ *    something is usually blocked waiting on them; async writeback is served
+ *    last.
+ *  - Writes are protected from starvation in two ways: a read-streak limit
+ *    (writes_starved) and per-queue deadlines that are checked every
+ *    fifo_batch dispatches.
+ *  - While the screen is off the starvation limit drops to
+ *    suspend_starved_limit so pending writes get flushed sooner.
  */
 #include <linux/blkdev.h>
 #include <linux/elevator.h>
@@ -17,57 +27,77 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/slab.h>
+#include <linux/kernel.h>
 #include <linux/state_notifier.h>
 
-#define MAPLE_IOSCHED_PATCHLEVEL	(8)
+/* Request classes, in the order they are served when nothing is starved */
+enum {
+	MAPLE_READ,		/* all reads */
+	MAPLE_SYNC_WRITE,	/* sync, metadata and prio writes */
+	MAPLE_ASYNC_WRITE,	/* background writeback, discards */
+	MAPLE_NR_CLASSES
+};
 
-enum { ASYNC, SYNC };
+/* Tunable defaults. Times are in ms and converted to jiffies at init. */
+#define DEF_SYNC_READ_EXPIRE		200	/* soft deadline for reads */
+#define DEF_SYNC_WRITE_EXPIRE		500	/* soft deadline for sync writes */
+#define DEF_ASYNC_WRITE_EXPIRE		800	/* soft deadline for async writes */
+#define DEF_FIFO_BATCH			8	/* dispatches between deadline checks */
+#define DEF_WRITES_STARVED		3	/* max reads served ahead of pending writes */
+#define DEF_SUSPEND_STARVED_LIMIT	1	/* same, while the screen is off */
 
-/* Tunables */
-static const int sync_read_expire = 350;	/* max time before a read sync is submitted. */
-static const int sync_write_expire = 550;	/* max time before a write sync is submitted. */
-static const int async_read_expire = 250;	/* ditto for read async, these limits are SOFT! */
-static const int async_write_expire = 450;	/* ditto for write async, these limits are SOFT! */
-static const int fifo_batch = 16;		/* # of sequential requests treated as one by the above parameters. */
-static const int writes_starved = 4;		/* max times reads can starve a write */
-static const int sleep_latency_multiple = 10;	/* multple for expire time when device is asleep */
-static const int suspend_starved_limit = 1;
+static const int write_first_order[MAPLE_NR_CLASSES] = {
+	MAPLE_SYNC_WRITE, MAPLE_ASYNC_WRITE, MAPLE_READ
+};
+static const int read_first_order[MAPLE_NR_CLASSES] = {
+	MAPLE_READ, MAPLE_SYNC_WRITE, MAPLE_ASYNC_WRITE
+};
 
 /* Elevator data */
 struct maple_data {
-	/* Request queues */
-	struct list_head fifo_list[2][2];
+	/* Request queues, one per class */
+	struct list_head fifo_list[MAPLE_NR_CLASSES];
 
 	/* Attributes */
 	unsigned int batched;
 	unsigned int starved;
 
-	/* Settings */
-	int fifo_expire[2][2];
+	/* Settings (fifo_expire is in jiffies) */
+	int fifo_expire[MAPLE_NR_CLASSES];
 	int fifo_batch;
 	int writes_starved;
-        int sleep_latency_multiple;
 	int suspend_starved_limit;
 };
 
 static inline struct maple_data *
-maple_get_data(struct request_queue *q) {
+maple_get_data(struct request_queue *q)
+{
 	return q->elevator->elevator_data;
+}
+
+static inline int maple_class(struct request *rq)
+{
+	if (!rq_data_dir(rq))
+		return MAPLE_READ;
+	if (rq_is_sync(rq) || (rq->cmd_flags & (REQ_META | REQ_PRIO)))
+		return MAPLE_SYNC_WRITE;
+	return MAPLE_ASYNC_WRITE;
 }
 
 static void
 maple_merged_requests(struct request_queue *q, struct request *rq,
-		    struct request *next)
+		      struct request *next)
 {
 	/*
-	 * If next expires before rq, assign its expire time to rq
-	 * and move into next position (next will be deleted) in fifo.
+	 * If next expires before rq, assign its expire time to rq and move
+	 * it into next's position (next will be deleted) in the fifo.
+	 * Only done within one queue so a request never changes list.
 	 */
-	if (!list_empty(&rq->queuelist) && !list_empty(&next->queuelist)) {
-		if (time_before(rq_fifo_time(next), rq_fifo_time(rq))) {
-			list_move(&rq->queuelist, &next->queuelist);
-			rq_set_fifo_time(rq, rq_fifo_time(next));
-		}
+	if (!list_empty(&rq->queuelist) && !list_empty(&next->queuelist) &&
+	    maple_class(rq) == maple_class(next) &&
+	    time_before(rq_fifo_time(next), rq_fifo_time(rq))) {
+		list_move(&rq->queuelist, &next->queuelist);
+		rq_set_fifo_time(rq, rq_fifo_time(next));
 	}
 
 	/* Delete next request */
@@ -78,151 +108,49 @@ static void
 maple_add_request(struct request_queue *q, struct request *rq)
 {
 	struct maple_data *mdata = maple_get_data(q);
-	const int sync = rq_is_sync(rq);
-	const int dir = rq_data_dir(rq);
+	const int cls = maple_class(rq);
 
-	/*
-	 * Add request to the proper fifo list and set its
-	 * expire time.
-	 */
-
-   	/* inrease expiration when device is asleep */
-   	unsigned int fifo_expire_suspended = mdata->fifo_expire[sync][dir] * mdata->sleep_latency_multiple;;
-   	if (!state_suspended && mdata->fifo_expire[sync][dir]) {
-   		rq_set_fifo_time(rq, jiffies + mdata->fifo_expire[sync][dir]);
-   		list_add_tail(&rq->queuelist, &mdata->fifo_list[sync][dir]);
-   	} else if (state_suspended && fifo_expire_suspended) {
-   		rq_set_fifo_time(rq, jiffies + fifo_expire_suspended);
-   		list_add_tail(&rq->queuelist, &mdata->fifo_list[sync][dir]);
-   	}
+	rq_set_fifo_time(rq, jiffies + mdata->fifo_expire[cls]);
+	list_add_tail(&rq->queuelist, &mdata->fifo_list[cls]);
 }
 
+/* Head of a queue if its deadline has passed, else NULL */
 static struct request *
-maple_expired_request(struct maple_data *mdata, int sync, int data_dir)
+maple_expired_request(struct maple_data *mdata, int cls)
 {
-	struct list_head *list = &mdata->fifo_list[sync][data_dir];
+	struct list_head *list = &mdata->fifo_list[cls];
 	struct request *rq;
 
 	if (list_empty(list))
 		return NULL;
 
-	/* Retrieve request */
 	rq = rq_entry_fifo(list->next);
-
-	/* Request has expired */
 	if (time_after_eq(jiffies, rq_fifo_time(rq)))
 		return rq;
 
 	return NULL;
 }
 
+/* Oldest expired request of the two write queues */
 static struct request *
-maple_choose_expired_request(struct maple_data *mdata)
+maple_expired_write(struct maple_data *mdata)
 {
-	struct request *rq_sync_read = maple_expired_request(mdata, SYNC, READ);
-	struct request *rq_sync_write = maple_expired_request(mdata, SYNC, WRITE);
-	struct request *rq_async_read = maple_expired_request(mdata, ASYNC, READ);
-	struct request *rq_async_write = maple_expired_request(mdata, ASYNC, WRITE);
+	struct request *sw = maple_expired_request(mdata, MAPLE_SYNC_WRITE);
+	struct request *aw = maple_expired_request(mdata, MAPLE_ASYNC_WRITE);
 
-	/* Reset (non-expired-)batch-counter */
-	mdata->batched = 0;
+	if (sw && aw)
+		return time_before(rq_fifo_time(aw), rq_fifo_time(sw)) ? aw : sw;
 
-	/*
-	 * Check expired requests.
-	 * Asynchronous requests have priority over synchronous.
-	 * Read requests have priority over write.
-	 */
-
-   if (rq_async_read && rq_sync_read) {
-     if (time_after(rq_fifo_time(rq_sync_read), rq_fifo_time(rq_async_read)))
-             return rq_async_read;
-   } else if (rq_async_read) {
-           return rq_async_read;
-   } else if (rq_sync_read) {
-           return rq_sync_read;
-   }
-
-   if (rq_async_write && rq_sync_write) {
-     if (time_after(rq_fifo_time(rq_sync_write), rq_fifo_time(rq_async_write)))
-             return rq_async_write;
-   } else if (rq_async_write) {
-           return rq_async_write;
-   } else if (rq_sync_write) {
-           return rq_sync_write;
-   }
-
-	return NULL;
+	return sw ? sw : aw;
 }
-
 
 static inline unsigned int
 maple_starvation_limit(struct maple_data *mdata)
-   {
+{
+	if (state_suspended)
+		return mdata->suspend_starved_limit;
 
-    if (state_suspended)
-
-    	return mdata->suspend_starved_limit;
 	return mdata->writes_starved;
-
-}
-
-static inline bool maple_should_force_write(struct maple_data *mdata)
-{
-	return mdata->starved >= maple_starvation_limit(mdata);
-}
-
-static struct request *maple_choose_expired_request_dir(struct maple_data *mdata, int data_dir)
-{
-    struct request *rq_async;
-    struct request *rq_sync;
-    struct request *rq;
-
-    rq_async = maple_expired_request(mdata, ASYNC, data_dir);
-    rq_sync = maple_expired_request(mdata, SYNC, data_dir);
-
-    if (rq_async && rq_sync) {
-        rq = time_before(rq_fifo_time(rq_async),
-                         rq_fifo_time(rq_sync))
-                  ? rq_async : rq_sync;
-    } else if (rq_async) {
-        rq = rq_async;
-    } else {
-        rq = rq_sync;
-    }
-
-    if (rq)
-        mdata->batched = 0;
-
-    return rq;
-}
-
-
-static struct request *
-maple_choose_request(struct maple_data *mdata, int data_dir)
-{
-	struct list_head *sync = mdata->fifo_list[SYNC];
-	struct list_head *async = mdata->fifo_list[ASYNC];
-
-	/* Increase (non-expired-)batch-counter */
-	mdata->batched++;
-
-
-	/*
-	 * Retrieve request from available fifo list.
-	 * Asynchronous requests have priority over synchronous.
-	 * Read requests have priority over write.
-	 */
-	if (!list_empty(&async[data_dir]))
-		return rq_entry_fifo(async[data_dir].next);
-	if (!list_empty(&sync[data_dir]))
-		return rq_entry_fifo(sync[data_dir].next);
-
-	if (!list_empty(&async[!data_dir]))
-			return rq_entry_fifo(async[!data_dir].next);
-	if (!list_empty(&sync[!data_dir]))
-		return rq_entry_fifo(sync[!data_dir].next);
-
-	return NULL;
 }
 
 static inline void
@@ -238,48 +166,63 @@ maple_dispatch_request(struct maple_data *mdata, struct request *rq)
 	if (rq_data_dir(rq)) {
 		mdata->starved = 0;
 	} else {
-		if (!list_empty(&mdata->fifo_list[SYNC][WRITE]) ||
-				!list_empty(&mdata->fifo_list[ASYNC][WRITE]))
+		if (!list_empty(&mdata->fifo_list[MAPLE_SYNC_WRITE]) ||
+		    !list_empty(&mdata->fifo_list[MAPLE_ASYNC_WRITE]))
 			mdata->starved++;
 	}
 }
+
 static int maple_dispatch_requests(struct request_queue *q, int force)
 {
-    struct maple_data *mdata = maple_get_data(q);
-    struct request *rq = NULL;
-    int data_dir = READ;
-    bool force_write;
+	struct maple_data *mdata = maple_get_data(q);
+	struct request *rq = NULL;
+	const bool force_write = mdata->starved >= maple_starvation_limit(mdata);
+	int i;
 
-    force_write = maple_should_force_write(mdata);
+	/* Every fifo_batch dispatches, honour expired deadlines */
+	if (mdata->batched >= (unsigned int)mdata->fifo_batch) {
+		mdata->batched = 0;
 
-    if (mdata->batched >= mdata->fifo_batch) {
-        if (force_write)
-            rq = maple_choose_expired_request_dir(mdata, WRITE);
-        if (!rq)
-            rq = maple_choose_expired_request(mdata);
-    }
+		if (force_write) {
+			rq = maple_expired_write(mdata);
+			if (!rq)
+				rq = maple_expired_request(mdata, MAPLE_READ);
+		} else {
+			rq = maple_expired_request(mdata, MAPLE_READ);
+			if (!rq)
+				rq = maple_expired_write(mdata);
+		}
+	}
 
-    if (!rq) {
-        if (force_write)
-            data_dir = WRITE;
+	if (!rq) {
+		const int *order = force_write ? write_first_order :
+						 read_first_order;
 
-        rq = maple_choose_request(mdata, data_dir);
-        if (!rq)
-            return 0;
-    }
+		for (i = 0; i < MAPLE_NR_CLASSES; i++) {
+			struct list_head *list = &mdata->fifo_list[order[i]];
 
-    maple_dispatch_request(mdata, rq);
-    return 1;
+			if (!list_empty(list)) {
+				rq = rq_entry_fifo(list->next);
+				break;
+			}
+		}
+		if (!rq)
+			return 0;
+
+		mdata->batched++;
+	}
+
+	maple_dispatch_request(mdata, rq);
+	return 1;
 }
 
 static struct request *
 maple_former_request(struct request_queue *q, struct request *rq)
 {
 	struct maple_data *mdata = maple_get_data(q);
-	const int sync = rq_is_sync(rq);
-	const int data_dir = rq_data_dir(rq);
+	const int cls = maple_class(rq);
 
-	if (rq->queuelist.prev == &mdata->fifo_list[sync][data_dir])
+	if (rq->queuelist.prev == &mdata->fifo_list[cls])
 		return NULL;
 
 	/* Return former request */
@@ -290,10 +233,9 @@ static struct request *
 maple_latter_request(struct request_queue *q, struct request *rq)
 {
 	struct maple_data *mdata = maple_get_data(q);
-	const int sync = rq_is_sync(rq);
-	const int data_dir = rq_data_dir(rq);
+	const int cls = maple_class(rq);
 
-	if (rq->queuelist.next == &mdata->fifo_list[sync][data_dir])
+	if (rq->queuelist.next == &mdata->fifo_list[cls])
 		return NULL;
 
 	/* Return latter request */
@@ -304,13 +246,14 @@ static int maple_init_queue(struct request_queue *q, struct elevator_type *e)
 {
 	struct maple_data *mdata;
 	struct elevator_queue *eq;
+	int i;
 
 	eq = elevator_alloc(q, e);
 	if (!eq)
 		return -ENOMEM;
 
-	/* Allocate structure */
-	mdata = kmalloc_node(sizeof(*mdata), GFP_KERNEL, q->node);
+	/* Allocate zeroed structure (starved/batched start at 0) */
+	mdata = kzalloc_node(sizeof(*mdata), GFP_KERNEL, q->node);
 	if (!mdata) {
 		kobject_put(&eq->kobj);
 		return -ENOMEM;
@@ -318,21 +261,16 @@ static int maple_init_queue(struct request_queue *q, struct elevator_type *e)
 	eq->elevator_data = mdata;
 
 	/* Initialize fifo lists */
-	INIT_LIST_HEAD(&mdata->fifo_list[SYNC][READ]);
-	INIT_LIST_HEAD(&mdata->fifo_list[SYNC][WRITE]);
-	INIT_LIST_HEAD(&mdata->fifo_list[ASYNC][READ]);
-	INIT_LIST_HEAD(&mdata->fifo_list[ASYNC][WRITE]);
+	for (i = 0; i < MAPLE_NR_CLASSES; i++)
+		INIT_LIST_HEAD(&mdata->fifo_list[i]);
 
-	/* Initialize data */
-	mdata->batched = 0;
-	mdata->fifo_expire[SYNC][READ] = sync_read_expire;
-	mdata->fifo_expire[SYNC][WRITE] = sync_write_expire;
-	mdata->fifo_expire[ASYNC][READ] = async_read_expire;
-	mdata->fifo_expire[ASYNC][WRITE] = async_write_expire;
-	mdata->fifo_batch = fifo_batch;
-	mdata->writes_starved = writes_starved;
-	mdata->sleep_latency_multiple = sleep_latency_multiple;
-	mdata->suspend_starved_limit = suspend_starved_limit;
+	/* Initialize settings */
+	mdata->fifo_expire[MAPLE_READ] = msecs_to_jiffies(DEF_SYNC_READ_EXPIRE);
+	mdata->fifo_expire[MAPLE_SYNC_WRITE] = msecs_to_jiffies(DEF_SYNC_WRITE_EXPIRE);
+	mdata->fifo_expire[MAPLE_ASYNC_WRITE] = msecs_to_jiffies(DEF_ASYNC_WRITE_EXPIRE);
+	mdata->fifo_batch = DEF_FIFO_BATCH;
+	mdata->writes_starved = DEF_WRITES_STARVED;
+	mdata->suspend_starved_limit = DEF_SUSPEND_STARVED_LIMIT;
 
 	spin_lock_irq(q->queue_lock);
 	q->elevator = eq;
@@ -353,21 +291,6 @@ maple_exit_queue(struct elevator_queue *e)
  * sysfs code
  */
 
-static ssize_t
-maple_var_show(int var, char *page)
-{
-	return sprintf(page, "%d\n", var);
-}
-
-static ssize_t
-maple_var_store(int *var, const char *page, size_t count)
-{
-	char *p = (char *) page;
-
-	*var = simple_strtol(p, &p, 10);
-	return count;
-}
-
 #define SHOW_FUNCTION(__FUNC, __VAR, __CONV)				\
 static ssize_t __FUNC(struct elevator_queue *e, char *page)		\
 {									\
@@ -375,15 +298,13 @@ static ssize_t __FUNC(struct elevator_queue *e, char *page)		\
 	int __data = __VAR;						\
 	if (__CONV)							\
 		__data = jiffies_to_msecs(__data);			\
-	return maple_var_show(__data, (page));			\
+	return sprintf(page, "%d\n", __data);				\
 }
-SHOW_FUNCTION(maple_sync_read_expire_show, mdata->fifo_expire[SYNC][READ], 1);
-SHOW_FUNCTION(maple_sync_write_expire_show, mdata->fifo_expire[SYNC][WRITE], 1);
-SHOW_FUNCTION(maple_async_read_expire_show, mdata->fifo_expire[ASYNC][READ], 1);
-SHOW_FUNCTION(maple_async_write_expire_show, mdata->fifo_expire[ASYNC][WRITE], 1);
+SHOW_FUNCTION(maple_sync_read_expire_show, mdata->fifo_expire[MAPLE_READ], 1);
+SHOW_FUNCTION(maple_sync_write_expire_show, mdata->fifo_expire[MAPLE_SYNC_WRITE], 1);
+SHOW_FUNCTION(maple_async_write_expire_show, mdata->fifo_expire[MAPLE_ASYNC_WRITE], 1);
 SHOW_FUNCTION(maple_fifo_batch_show, mdata->fifo_batch, 0);
 SHOW_FUNCTION(maple_writes_starved_show, mdata->writes_starved, 0);
-SHOW_FUNCTION(maple_sleep_latency_multiple_show, mdata->sleep_latency_multiple, 0);
 SHOW_FUNCTION(maple_suspend_starved_limit_show, mdata->suspend_starved_limit, 0);
 #undef SHOW_FUNCTION
 
@@ -392,24 +313,21 @@ static ssize_t __FUNC(struct elevator_queue *e, const char *page, size_t count)	
 {									\
 	struct maple_data *mdata = e->elevator_data;			\
 	int __data;							\
-	int ret = maple_var_store(&__data, (page), count);		\
-	if (__data < (MIN))						\
-		__data = (MIN);						\
-	else if (__data > (MAX))					\
-		__data = (MAX);						\
+	int ret = kstrtoint(page, 10, &__data);				\
+	if (ret)							\
+		return ret;						\
+	__data = clamp(__data, (int)(MIN), (int)(MAX));			\
 	if (__CONV)							\
 		*(__PTR) = msecs_to_jiffies(__data);			\
 	else								\
 		*(__PTR) = __data;					\
-	return ret;							\
+	return count;							\
 }
-STORE_FUNCTION(maple_sync_read_expire_store, &mdata->fifo_expire[SYNC][READ], 0, 5000, 1);
-STORE_FUNCTION(maple_sync_write_expire_store, &mdata->fifo_expire[SYNC][WRITE], 0, 5000, 1);
-STORE_FUNCTION(maple_async_read_expire_store, &mdata->fifo_expire[ASYNC][READ], 0, 5000, 1);
-STORE_FUNCTION(maple_async_write_expire_store, &mdata->fifo_expire[ASYNC][WRITE], 0, 5000, 1);
+STORE_FUNCTION(maple_sync_read_expire_store, &mdata->fifo_expire[MAPLE_READ], 1, 5000, 1);
+STORE_FUNCTION(maple_sync_write_expire_store, &mdata->fifo_expire[MAPLE_SYNC_WRITE], 1, 5000, 1);
+STORE_FUNCTION(maple_async_write_expire_store, &mdata->fifo_expire[MAPLE_ASYNC_WRITE], 1, 5000, 1);
 STORE_FUNCTION(maple_fifo_batch_store, &mdata->fifo_batch, 1, 64, 0);
 STORE_FUNCTION(maple_writes_starved_store, &mdata->writes_starved, 1, 16, 0);
-STORE_FUNCTION(maple_sleep_latency_multiple_store, &mdata->sleep_latency_multiple, 1, 20, 0);
 STORE_FUNCTION(maple_suspend_starved_limit_store, &mdata->suspend_starved_limit, 1, 8, 0);
 #undef STORE_FUNCTION
 
@@ -420,11 +338,9 @@ STORE_FUNCTION(maple_suspend_starved_limit_store, &mdata->suspend_starved_limit,
 static struct elv_fs_entry maple_attrs[] = {
 	DD_ATTR(sync_read_expire),
 	DD_ATTR(sync_write_expire),
-	DD_ATTR(async_read_expire),
 	DD_ATTR(async_write_expire),
 	DD_ATTR(fifo_batch),
 	DD_ATTR(writes_starved),
-        DD_ATTR(sleep_latency_multiple),
 	DD_ATTR(suspend_starved_limit),
 	__ATTR_NULL
 };
@@ -465,4 +381,5 @@ module_exit(maple_exit);
 MODULE_AUTHOR("Joe Maples");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Maple I/O Scheduler");
-MODULE_VERSION("1.0");
+MODULE_VERSION("1.1");
+
