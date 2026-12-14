@@ -13,6 +13,7 @@
 
 #include <linux/export.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 
 #include "kgsl.h"
 #include "kgsl_pwrscale.h"
@@ -46,6 +47,7 @@ void kgsl_pwrscale_sleep(struct kgsl_device *device)
 	if (!device->pwrscale.enabled)
 		return;
 	device->pwrscale.on_time = 0;
+	device->pwrscale.gpu_busy_valid = false;
 
 	/* to call devfreq_suspend_device() from a kernel thread */
 	queue_work(device->pwrscale.devfreq_wq,
@@ -69,6 +71,7 @@ void kgsl_pwrscale_wake(struct kgsl_device *device)
 		return;
 	/* clear old stats before waking */
 	memset(&psc->accum_stats, 0, sizeof(psc->accum_stats));
+	psc->gpu_busy_valid = false;
 	memset(&last_xstats, 0, sizeof(last_xstats));
 
 	/* and any hw activity from waking up*/
@@ -168,8 +171,8 @@ void kgsl_pwrscale_disable(struct kgsl_device *device)
 	if (device->pwrscale.devfreqptr)
 		queue_work(device->pwrscale.devfreq_wq,
 			&device->pwrscale.devfreq_suspend_ws);
-	device->pwrscale.enabled = false;
-	kgsl_pwrctrl_pwrlevel_change(device, KGSL_PWRLEVEL_TURBO);
+		device->pwrscale.gpu_busy_valid = false;
+(device, KGSL_PWRLEVEL_TURBO);
 }
 EXPORT_SYMBOL(kgsl_pwrscale_disable);
 
@@ -315,23 +318,36 @@ int kgsl_devfreq_get_dev_status(struct device *dev,
 
 
 	stat->busy_time = pwrscale->accum_stats.busy_time;
+	/* Original value for non-governor accounting. */
+	{
+		u64 raw_busy_time = stat->busy_time;
 
- /*
-  * Smooth GPU utilisation before
-  * passing it to devfreq.
-  */
- pwrscale->gpu_busy_last =
-  stat->busy_time;
+	/* Filter utilization, not raw busy time. Keep the raw counters
+	 * for bus monitoring, KGSL accounting and tracepoints below.
+	 * Immediate ramp-up; 1/4 step on falling load.
+	 */
+	{
+		u64 raw_busy = stat->busy_time;
+		u64 total = stat->total_time;
+		u32 util;
 
- if (pwrscale->gpu_busy_samples < 4)
-  pwrscale->gpu_busy_samples++;
+		if (total) {
+			raw_busy = min_t(u64, raw_busy, total);
+			util = (u32)div64_u64(raw_busy * 100, total);
+			if (!pwrscale->gpu_busy_valid ||
+			    util >= pwrscale->gpu_busy_avg)
+				pwrscale->gpu_busy_avg = util;
+			else
+				pwrscale->gpu_busy_avg =
+					(3 * pwrscale->gpu_busy_avg + util) / 4;
+			pwrscale->gpu_busy_valid = true;
+			stat->busy_time = div64_u64(
+				(u64)pwrscale->gpu_busy_avg * total, 100);
+		} else {
+			stat->busy_time = 0;
+		}
+	}
 
- pwrscale->gpu_busy_avg =
-  ((pwrscale->gpu_busy_avg * 3) +
-   pwrscale->gpu_busy_last) / 4;
-
- stat->busy_time =
-  pwrscale->gpu_busy_avg;
 
 
 	stat->current_frequency = kgsl_pwrctrl_active_freq(&device->pwrctrl);
@@ -346,7 +362,7 @@ int kgsl_devfreq_get_dev_status(struct device *dev,
 			(struct xstats *)last_status.private_data;
 
 		last_status.total_time = stat->total_time;
-		last_status.busy_time = stat->busy_time;
+		last_status.busy_time = raw_busy_time;
 		last_status.current_frequency = stat->current_frequency;
 
 		last_b->ram_time = device->pwrscale.accum_stats.ram_time;
@@ -354,7 +370,8 @@ int kgsl_devfreq_get_dev_status(struct device *dev,
 		last_b->mod = device->pwrctrl.bus_mod;
 	}
 
-	kgsl_pwrctrl_busy_time(device, stat->total_time, stat->busy_time);
+	kgsl_pwrctrl_busy_time(device, stat->total_time, raw_busy_time);
+	}
 	trace_kgsl_pwrstats(device, stat->total_time, &pwrscale->accum_stats);
 	memset(&pwrscale->accum_stats, 0, sizeof(pwrscale->accum_stats));
 

@@ -44,9 +44,8 @@ static DEFINE_SPINLOCK(suspend_lock);
  * intervals that may need early intervention when
  * seen with LONG_FRAME lengths
  */
-#define GPU_LOAD_UP		90
-#define GPU_IDLE_HYSTERESIS 3
-#define GPU_LOAD_DOWN		55
+#define BUSY_BIN		95
+#define GPU_DOWN_HYSTERESIS	3
 #define LONG_FRAME		25000
 #define MAX_TZ_VERSION		0
 
@@ -83,7 +82,30 @@ static bool suspended = false;
 
 static struct workqueue_struct *workqueue;
 
-static struct devfreq *tz_devfreq_g;
+
+/* This governor already supports only one GPU instance. */
+static struct devfreq *hyst_owner;
+static unsigned int down_count;
+static void tz_hyst_reset(void)
+{
+	down_count = 0;
+}
+static unsigned long tz_hyst_target(struct devfreq *df,
+		unsigned long current, unsigned long target)
+{
+	if (hyst_owner != df) {
+		hyst_owner = df;
+		tz_hyst_reset();
+	}
+	if (target >= current) {
+		tz_hyst_reset();
+		return target;
+	}
+	if (++down_count < GPU_DOWN_HYSTERESIS)
+		return current;
+	tz_hyst_reset();
+	return target;
+}
 static struct work_struct boost_work;
 static struct delayed_work unboost_work;
 static bool gpu_boost_running;
@@ -307,7 +329,6 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 	int val, level = 0;
 	unsigned int scm_data[3];
 	static int busy_bin, frame_flag;
-static unsigned int gpu_idle_count;
 
 	/* keeps stats.private_data == NULL   */
 	result = devfreq->profile->get_dev_status(devfreq->dev.parent, &stats);
@@ -328,13 +349,15 @@ static unsigned int gpu_idle_count;
 	 * Force to use & record as min freq when system has
 	 * entered pm-suspend or screen-off state.
 	 */
-	if (suspended || state_suspended) {
+	
+		tz_hyst_reset();
 		*freq = devfreq->profile->freq_table[devfreq->profile->max_state - 1];
 		return 0;
 	}
 
 #ifdef CONFIG_ADRENO_IDLER
-	if (adreno_idler(stats, devfreq, freq)) {
+	
+		tz_hyst_reset();
 		/* adreno_idler has asked to bail out now */
 		return 0;
 	}
@@ -357,18 +380,13 @@ static unsigned int gpu_idle_count;
 		return 0;
 	}
 
-	if ((stats.busy_time * 100 / stats.total_time) > GPU_LOAD_UP) {
+	if ((stats.busy_time * 100 / stats.total_time) > BUSY_BIN) {
 		busy_bin += stats.busy_time;
-        gpu_idle_count = 0;
-
 		if (stats.total_time > LONG_FRAME)
 			frame_flag = 1;
 	} else {
 		busy_bin = 0;
-		if (++gpu_idle_count >= GPU_IDLE_HYSTERESIS) {
-                frame_flag = 0;
-                gpu_idle_count = 0;
-        }
+		frame_flag = 0;
 	}
 
 	level = devfreq_get_freq_level(devfreq, stats.current_frequency);
@@ -408,6 +426,7 @@ static unsigned int gpu_idle_count;
 	}
 
 	*freq = devfreq->profile->freq_table[level];
+	*freq = tz_hyst_target(devfreq, stats.current_frequency, *freq);
 	return 0;
 }
 
@@ -437,8 +456,9 @@ static int tz_notify(struct notifier_block *nb, unsigned long type, void *devp)
 	return notifier_from_errno(result);
 }
 
-static int tz_start(struct devfreq *devfreq)
-{
+
+	hyst_owner = devfreq;
+	tz_hyst_reset();
 	struct devfreq_msm_adreno_tz_data *priv;
 	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1];
 	int i, out, ret;
@@ -493,8 +513,9 @@ static int tz_start(struct devfreq *devfreq)
 	return kgsl_devfreq_add_notifier(devfreq->dev.parent, &priv->nb);
 }
 
-static int tz_stop(struct devfreq *devfreq)
-{
+
+	tz_hyst_reset();
+	hyst_owner = NULL;
 	int i;
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 
@@ -511,8 +532,8 @@ static int tz_stop(struct devfreq *devfreq)
 	return 0;
 }
 
-static int tz_suspend(struct devfreq *devfreq)
-{
+
+	tz_hyst_reset();
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	unsigned int scm_data[2] = {0, 0};
 	__secure_tz_reset_entry2(scm_data, sizeof(scm_data), priv->is_64);
@@ -567,6 +588,7 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		break;
 
 	case DEVFREQ_GOV_RESUME:
+		tz_hyst_reset();
 		spin_lock(&suspend_lock);
 		suspend_time += suspend_time_ms();
 		suspended = false;

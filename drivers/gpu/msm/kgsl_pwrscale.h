@@ -85,15 +85,9 @@ struct kgsl_pwrscale {
 
 	s64 freq_change_time;
 
- /*
-  * GPU workload history.
-  *
-  * Used to smooth devfreq utilisation
-  * without changing raw KGSL statistics.
-  */
- unsigned int gpu_busy_avg;
- unsigned int gpu_busy_last;
- unsigned int gpu_busy_samples;
+	/* Filtered utilization, 0..100; valid flag is reset on wake. */
+	unsigned int gpu_busy_avg;
+	bool gpu_busy_valid;
 
 	struct srcu_notifier_head nh;
 	struct workqueue_struct *devfreq_wq;
