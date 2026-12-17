@@ -60,39 +60,59 @@ module_param_named(adreno_idler_downdifferential, downdifferential, uint, 0664);
 static bool adreno_idler_active = true;
 module_param_named(adreno_idler_active, adreno_idler_active, bool, 0664);
 
-static unsigned int idlecount = 0;
+/* Count only consecutive idle samples, saturating at idlewait. */
+static unsigned int idlecount;
 
 int adreno_idler(struct devfreq_dev_status stats, struct devfreq *devfreq,
 		 unsigned long *freq)
 {
-	if (!adreno_idler_active)
-		return 0;
+	unsigned long min_freq;
 
-	if (stats.busy_time < idleworkload) {
-		/* busy_time >= idleworkload should be considered as a non-idle workload. */
-		idlecount++;
-		if (*freq == devfreq->profile->freq_table[devfreq->profile->max_state - 1]) {
-			/* Frequency is already at its lowest.
-			   No need to calculate things, so bail out. */
-			return 1;
-		}
-		if (idlecount >= idlewait &&
-		    stats.busy_time * 100 < stats.total_time * downdifferential) {
-			/* We are idle for (idlewait + 1)'th time! Ramp down the frequency now. */
-			*freq = devfreq->profile->freq_table[devfreq->profile->max_state - 1];
-			idlecount--;
-			return 1;
-		}
-	} else if (state_suspended) {
-		/* GPU shouldn't be used for much while display is off, so ramp down the frequency */
-		*freq = devfreq->profile->freq_table[devfreq->profile->max_state - 1];
-		return 1;
-	} else {
+	if (!adreno_idler_active) {
 		idlecount = 0;
-		/* Do not return 1 here and allow rest of the algorithm to
-		   figure out the appropriate frequency for current workload.
-		   It can even set it back to the lowest frequency. */
+		return 0;
 	}
+
+	min_freq = devfreq->profile->freq_table[
+		devfreq->profile->max_state - 1];
+
+	/* Do not retain history when the display is suspended. */
+	if (state_suspended) {
+		idlecount = 0;
+		*freq = min_freq;
+		return 1;
+	}
+
+	/* The governor already selected the lowest frequency. */
+	if (*freq == min_freq) {
+		idlecount = 0;
+		return 1;
+	}
+
+	/* Active rendering invalidates earlier idle samples. */
+	if (stats.busy_time >= idleworkload || !stats.total_time ||
+	    stats.busy_time > stats.total_time) {
+		idlecount = 0;
+		return 0;
+	}
+
+	/* Require both low absolute busy time and low relative load. */
+	if ((u64)stats.busy_time * 100 >=
+	    (u64)stats.total_time * downdifferential) {
+		idlecount = 0;
+		return 0;
+	}
+
+	/* Avoid overflow and support runtime changes to idlewait. */
+	if (idlecount < idlewait)
+		idlecount++;
+
+	if (idlecount >= idlewait) {
+		idlecount = 0;
+		*freq = min_freq;
+		return 1;
+	}
+
 	return 0;
 }
 EXPORT_SYMBOL(adreno_idler);
