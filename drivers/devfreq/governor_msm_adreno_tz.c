@@ -92,17 +92,27 @@ static bool gpu_ib_enabled;
 static bool gpu_boost_running;
 static unsigned long gpu_ib_expires;
 static unsigned long gpu_ib_saved_min;
-/* A percentage of the maximum supported frequency; zero disables boosting. */
-static unsigned long boost_freq = 70;
+
+/* Defaults require no userspace initialization. */
+#define GPU_IB_DEFAULT_PERCENT 70
+#define GPU_IB_DEFAULT_DURATION_MS 80
+
+/* boost_freq is a percentage, NOT a frequency in Hz. Zero disables boost. */
+static unsigned long boost_freq = GPU_IB_DEFAULT_PERCENT;
 module_param(boost_freq, ulong, 0644);
-/* Duration in milliseconds; zero disables boosting. */
-static unsigned long boost_duration = 80;
+MODULE_PARM_DESC(boost_freq,
+	"GPU input boost percentage (0 disables; values above 100 clamp to 100)");
+
+/* Boost hold time in milliseconds; zero disables boost. */
+static unsigned long boost_duration = GPU_IB_DEFAULT_DURATION_MS;
 module_param(boost_duration, ulong, 0644);
+MODULE_PARM_DESC(boost_duration,
+	"GPU input boost duration in ms (0 disables; capped at 1000)");
 
 static unsigned long gpu_input_boost_freq(struct devfreq *df)
 {
 	unsigned long target, selected = 0;
-	unsigned long percent = min(boost_freq, 100UL);
+	unsigned long percent = min(READ_ONCE(boost_freq), 100UL);
 	int i;
 
 	/* Divide first to avoid overflow on 32-bit kernels. */
