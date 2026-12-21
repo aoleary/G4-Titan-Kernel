@@ -92,6 +92,7 @@ static bool gpu_ib_enabled;
 static bool gpu_boost_running;
 static unsigned long gpu_ib_expires;
 static unsigned long gpu_ib_saved_min;
+static unsigned long gpu_ib_applied_min;
 
 /* Defaults require no userspace initialization. */
 #define GPU_IB_DEFAULT_PERCENT 70
@@ -570,6 +571,7 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		if (!result) {
 			spin_lock_irqsave(&gpu_ib_lock, flags);
 			tz_devfreq_g = devfreq;
+			gpu_ib_expires = 0;
 			gpu_ib_enabled = true;
 			spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		}
@@ -586,10 +588,13 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		cancel_work_sync(&boost_work);
 		cancel_delayed_work_sync(&unboost_work);
 		mutex_lock(&gpu_ib_mutex);
+		mutex_lock(&devfreq->lock);
 		if (gpu_boost_running) {
-			devfreq->min_freq = gpu_ib_saved_min;
+			if (devfreq->min_freq == gpu_ib_applied_min)
+				devfreq->min_freq = gpu_ib_saved_min;
 			gpu_boost_running = false;
 		}
+		mutex_unlock(&devfreq->lock);
 		mutex_unlock(&gpu_ib_mutex);
 		spin_lock_irqsave(&gpu_ib_lock, flags);
 		tz_devfreq_g = NULL;
@@ -607,10 +612,13 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		cancel_work_sync(&boost_work);
 		cancel_delayed_work_sync(&unboost_work);
 		mutex_lock(&gpu_ib_mutex);
+		mutex_lock(&devfreq->lock);
 		if (gpu_boost_running) {
-			devfreq->min_freq = gpu_ib_saved_min;
+			if (devfreq->min_freq == gpu_ib_applied_min)
+				devfreq->min_freq = gpu_ib_saved_min;
 			gpu_boost_running = false;
 		}
+		mutex_unlock(&devfreq->lock);
 		mutex_unlock(&gpu_ib_mutex);
 		result = tz_suspend(devfreq);
 		if (!result) {
@@ -625,12 +633,11 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		spin_lock(&suspend_lock);
 		suspend_time += suspend_time_ms();
 		suspended = false;
+		suspend_start = 0;
+		spin_unlock(&suspend_lock);
 		spin_lock_irqsave(&gpu_ib_lock, flags);
 		gpu_ib_enabled = true;
 		spin_unlock_irqrestore(&gpu_ib_lock, flags);
-		/* Reset the suspend_start when gpu resumes */
-		suspend_start = 0;
-		spin_unlock(&suspend_lock);
 		/* fallthrough */
 
 	case DEVFREQ_GOV_INTERVAL:
@@ -701,13 +708,6 @@ static struct devfreq_governor msm_adreno_tz = {
 	.event_handler = tz_handler,
 };
 
-static void gpu_update_devfreq(struct devfreq *devfreq)
-{
-	mutex_lock(&devfreq->lock);
-	update_devfreq(devfreq);
-	mutex_unlock(&devfreq->lock);
-}
-
 static void gpu_boost_worker(struct work_struct *work)
 {
 	struct devfreq *df;
@@ -720,14 +720,21 @@ static void gpu_boost_worker(struct work_struct *work)
 	if (!df)
 		goto out;
 
+	mutex_lock(&df->lock);
 	target = gpu_input_boost_freq(df);
 	if (!gpu_boost_running) {
 		gpu_ib_saved_min = df->min_freq;
 		gpu_boost_running = true;
+	} else if (df->min_freq != gpu_ib_applied_min) {
+		/* Another writer changed the minimum while boost was active. */
+		gpu_ib_saved_min = df->min_freq;
 	}
-	/* Never lower an existing minimum frequency constraint. */
-	df->min_freq = max(gpu_ib_saved_min, target);
-	gpu_update_devfreq(df);
+	gpu_ib_applied_min = max(gpu_ib_saved_min, target);
+	if (df->min_freq != gpu_ib_applied_min) {
+		df->min_freq = gpu_ib_applied_min;
+		update_devfreq(df);
+	}
+	mutex_unlock(&df->lock);
 
 	spin_lock_irqsave(&gpu_ib_lock, flags);
 	delay = time_after(gpu_ib_expires, jiffies) ?
@@ -746,18 +753,29 @@ static void gpu_unboost_worker(struct work_struct *work)
 	mutex_lock(&gpu_ib_mutex);
 	spin_lock_irqsave(&gpu_ib_lock, flags);
 	df = tz_devfreq_g;
+	spin_unlock_irqrestore(&gpu_ib_lock, flags);
+	if (!df)
+		goto out;
+
+	mutex_lock(&df->lock);
+	/* Hold the input lock through the release decision and min update. */
+	spin_lock_irqsave(&gpu_ib_lock, flags);
 	if (gpu_ib_enabled && time_before(jiffies, gpu_ib_expires)) {
 		delay = gpu_ib_expires - jiffies;
 		spin_unlock_irqrestore(&gpu_ib_lock, flags);
+		mutex_unlock(&df->lock);
 		mod_delayed_work(system_highpri_wq, &unboost_work, delay);
 		goto out;
 	}
-	spin_unlock_irqrestore(&gpu_ib_lock, flags);
-	if (df && gpu_boost_running) {
-		df->min_freq = gpu_ib_saved_min;
-		gpu_update_devfreq(df);
+	if (gpu_boost_running) {
+		if (df->min_freq == gpu_ib_applied_min)
+			df->min_freq = gpu_ib_saved_min;
 		gpu_boost_running = false;
 	}
+	spin_unlock_irqrestore(&gpu_ib_lock, flags);
+	/* update_devfreq may sleep, so never call it under gpu_ib_lock. */
+	update_devfreq(df);
+	mutex_unlock(&df->lock);
 out:
 	mutex_unlock(&gpu_ib_mutex);
 }
