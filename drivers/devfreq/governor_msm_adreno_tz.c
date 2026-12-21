@@ -749,6 +749,7 @@ static void gpu_unboost_worker(struct work_struct *work)
 {
 	struct devfreq *df;
 	unsigned long flags, delay;
+	bool freq_changed = false;
 
 	mutex_lock(&gpu_ib_mutex);
 	spin_lock_irqsave(&gpu_ib_lock, flags);
@@ -767,15 +768,23 @@ static void gpu_unboost_worker(struct work_struct *work)
 		mod_delayed_work(system_highpri_wq, &unboost_work, delay);
 		goto out;
 	}
-	if (gpu_boost_running) {
-		if (df->min_freq == gpu_ib_applied_min)
-			df->min_freq = gpu_ib_saved_min;
-		gpu_boost_running = false;
-	}
-	spin_unlock_irqrestore(&gpu_ib_lock, flags);
-	/* update_devfreq may sleep, so never call it under gpu_ib_lock. */
-	update_devfreq(df);
-	mutex_unlock(&df->lock);
+         if (gpu_boost_running) {
+        	if (df->min_freq == gpu_ib_applied_min &&
+        	    df->min_freq != gpu_ib_saved_min) {
+        		df->min_freq = gpu_ib_saved_min;
+        		freq_changed = true;
+        	}
+
+        	gpu_boost_running = false;
+        }
+
+        spin_unlock_irqrestore(&gpu_ib_lock, flags);
+
+        /* Only update devfreq when the minimum constraint changed. */
+        if (freq_changed)
+        	update_devfreq(df);
+
+        mutex_unlock(&df->lock);
 out:
 	mutex_unlock(&gpu_ib_mutex);
 }
