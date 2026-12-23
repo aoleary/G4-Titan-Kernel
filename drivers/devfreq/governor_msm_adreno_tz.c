@@ -90,6 +90,7 @@ static DEFINE_SPINLOCK(gpu_ib_lock);
 static DEFINE_MUTEX(gpu_ib_mutex);
 static bool gpu_ib_enabled;
 static bool gpu_boost_running;
+static bool gpu_ib_pending;
 static unsigned long gpu_ib_expires;
 static unsigned long gpu_ib_saved_min;
 static unsigned long gpu_ib_applied_min;
@@ -572,6 +573,8 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 			spin_lock_irqsave(&gpu_ib_lock, flags);
 			tz_devfreq_g = devfreq;
 			gpu_ib_expires = 0;
+			gpu_ib_pending = false;
+			gpu_boost_running = false;
 			gpu_ib_enabled = true;
 			spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		}
@@ -587,6 +590,9 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		cancel_work_sync(&boost_work);
 		cancel_delayed_work_sync(&unboost_work);
+		spin_lock_irqsave(&gpu_ib_lock, flags);
+		gpu_ib_pending = false;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		mutex_lock(&gpu_ib_mutex);
 		mutex_lock(&devfreq->lock);
 		if (gpu_boost_running) {
@@ -611,6 +617,9 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		cancel_work_sync(&boost_work);
 		cancel_delayed_work_sync(&unboost_work);
+		spin_lock_irqsave(&gpu_ib_lock, flags);
+		gpu_ib_pending = false;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		mutex_lock(&gpu_ib_mutex);
 		mutex_lock(&devfreq->lock);
 		if (gpu_boost_running) {
@@ -724,7 +733,6 @@ static void gpu_boost_worker(struct work_struct *work)
 	target = gpu_input_boost_freq(df);
 	if (!gpu_boost_running) {
 		gpu_ib_saved_min = df->min_freq;
-		gpu_boost_running = true;
 	} else if (df->min_freq != gpu_ib_applied_min) {
 		/* Another writer changed the minimum while boost was active. */
 		gpu_ib_saved_min = df->min_freq;
@@ -737,11 +745,18 @@ static void gpu_boost_worker(struct work_struct *work)
 	mutex_unlock(&df->lock);
 
 	spin_lock_irqsave(&gpu_ib_lock, flags);
+	gpu_boost_running = true;
+	gpu_ib_pending = false;
 	delay = time_after(gpu_ib_expires, jiffies) ?
 		gpu_ib_expires - jiffies : 1;
 	spin_unlock_irqrestore(&gpu_ib_lock, flags);
 	mod_delayed_work(system_highpri_wq, &unboost_work, delay);
 out:
+	if (!df) {
+		spin_lock_irqsave(&gpu_ib_lock, flags);
+		gpu_ib_pending = false;
+		spin_unlock_irqrestore(&gpu_ib_lock, flags);
+	}
 	mutex_unlock(&gpu_ib_mutex);
 }
 
@@ -806,8 +821,11 @@ static void gpu_ib_input_event(struct input_handle *handle,
 	spin_lock_irqsave(&gpu_ib_lock, flags);
 	if (gpu_ib_enabled && tz_devfreq_g) {
 		gpu_ib_expires = jiffies + max(1UL, msecs_to_jiffies(duration));
-		/* Queue under the lock so STOP cannot miss a new work item. */
-		queue_work(system_highpri_wq, &boost_work);
+		/* One worker per idle-to-active transition. */
+		if (!gpu_ib_pending && !gpu_boost_running) {
+			gpu_ib_pending = true;
+			queue_work(system_highpri_wq, &boost_work);
+		}
 	}
 	spin_unlock_irqrestore(&gpu_ib_lock, flags);
 }
