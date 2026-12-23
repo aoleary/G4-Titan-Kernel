@@ -92,8 +92,8 @@ static bool gpu_ib_enabled;
 static bool gpu_boost_running;
 static bool gpu_ib_pending;
 static unsigned long gpu_ib_expires;
-static unsigned long gpu_ib_saved_min;
-static unsigned long gpu_ib_applied_min;
+/* Independent floor, applied by this governor under devfreq->lock. */
+static unsigned long gpu_ib_floor;
 
 /* Defaults require no userspace initialization. */
 #define GPU_IB_DEFAULT_PERCENT 70
@@ -365,12 +365,14 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 	 */
 	if (suspended || state_suspended) {
 		*freq = devfreq->profile->freq_table[devfreq->profile->max_state - 1];
+		*freq = max(*freq, gpu_ib_floor);
 		return 0;
 	}
 
 #ifdef CONFIG_ADRENO_IDLER
 	if (adreno_idler(stats, devfreq, freq)) {
 		/* adreno_idler has asked to bail out now */
+		*freq = max(*freq, gpu_ib_floor);
 		return 0;
 	}
 #endif
@@ -389,6 +391,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 	if ((stats.total_time == 0) ||
 		(priv->bin.total_time < FLOOR) ||
 		(unsigned int) priv->bin.busy_time < MIN_BUSY) {
+		*freq = max(*freq, gpu_ib_floor);
 		return 0;
 	}
 
@@ -438,6 +441,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 	}
 
 	*freq = devfreq->profile->freq_table[level];
+	*freq = max(*freq, gpu_ib_floor);
 	return 0;
 }
 
@@ -595,11 +599,8 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		mutex_lock(&gpu_ib_mutex);
 		mutex_lock(&devfreq->lock);
-		if (gpu_boost_running) {
-			if (devfreq->min_freq == gpu_ib_applied_min)
-				devfreq->min_freq = gpu_ib_saved_min;
-			gpu_boost_running = false;
-		}
+		gpu_ib_floor = 0;
+		gpu_boost_running = false;
 		mutex_unlock(&devfreq->lock);
 		mutex_unlock(&gpu_ib_mutex);
 		spin_lock_irqsave(&gpu_ib_lock, flags);
@@ -622,11 +623,8 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		spin_unlock_irqrestore(&gpu_ib_lock, flags);
 		mutex_lock(&gpu_ib_mutex);
 		mutex_lock(&devfreq->lock);
-		if (gpu_boost_running) {
-			if (devfreq->min_freq == gpu_ib_applied_min)
-				devfreq->min_freq = gpu_ib_saved_min;
-			gpu_boost_running = false;
-		}
+		gpu_ib_floor = 0;
+		gpu_boost_running = false;
 		mutex_unlock(&devfreq->lock);
 		mutex_unlock(&gpu_ib_mutex);
 		result = tz_suspend(devfreq);
@@ -731,15 +729,8 @@ static void gpu_boost_worker(struct work_struct *work)
 
 	mutex_lock(&df->lock);
 	target = gpu_input_boost_freq(df);
-	if (!gpu_boost_running) {
-		gpu_ib_saved_min = df->min_freq;
-	} else if (df->min_freq != gpu_ib_applied_min) {
-		/* Another writer changed the minimum while boost was active. */
-		gpu_ib_saved_min = df->min_freq;
-	}
-	gpu_ib_applied_min = max(gpu_ib_saved_min, target);
-	if (df->min_freq != gpu_ib_applied_min) {
-		df->min_freq = gpu_ib_applied_min;
+	if (gpu_ib_floor != target) {
+		gpu_ib_floor = target;
 		update_devfreq(df);
 	}
 	mutex_unlock(&df->lock);
@@ -784,16 +775,13 @@ static void gpu_unboost_worker(struct work_struct *work)
 		goto out;
 	}
          if (gpu_boost_running) {
-        	if (df->min_freq == gpu_ib_applied_min &&
-        	    df->min_freq != gpu_ib_saved_min) {
-        		df->min_freq = gpu_ib_saved_min;
-        		freq_changed = true;
-        	}
-
-        	gpu_boost_running = false;
-        }
-
-        spin_unlock_irqrestore(&gpu_ib_lock, flags);
+		if (gpu_ib_floor) {
+			gpu_ib_floor = 0;
+			freq_changed = true;
+		}
+		gpu_boost_running = false;
+	}
+	spin_unlock_irqrestore(&gpu_ib_lock, flags);
 
         /* Only update devfreq when the minimum constraint changed. */
         if (freq_changed)
