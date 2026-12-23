@@ -365,7 +365,6 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 	 */
 	if (suspended || state_suspended) {
 		*freq = devfreq->profile->freq_table[devfreq->profile->max_state - 1];
-		*freq = max(*freq, gpu_ib_floor);
 		return 0;
 	}
 
