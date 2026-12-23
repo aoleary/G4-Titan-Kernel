@@ -984,6 +984,10 @@ static void firmware_class_timeout_work(struct work_struct *work)
 	struct firmware_priv *fw_priv = container_of(work,
 			struct firmware_priv, timeout_work.work);
 
+        if (fw_priv->buf && fw_priv->buf->fw_id &&
+            !strcmp(fw_priv->buf->fw_id, "modem.b07"))
+                pr_err("PIL_DIAG: modem.b07 timeout worker fired\n");
+
 	mutex_lock(&fw_lock);
 	fw_load_abort(fw_priv);
 	mutex_unlock(&fw_lock);
@@ -1029,6 +1033,9 @@ static int _request_firmware_load(struct firmware_priv *fw_priv, bool uevent,
 			&firmware_direct_attr_data : &firmware_attr_data;
 
 	/* fall back on userspace loading */
+        if (buf->fw_id && !strcmp(buf->fw_id, "modem.b07"))
+                pr_err("PIL_DIAG: modem.b07 fallback start dest=%pa size=%zu timeout_jiffies=%ld\n",
+                       &buf->dest_addr, buf->dest_size, timeout);
 	buf->is_paged_buf = buf->dest_addr ? false : true;
 
 	dev_set_uevent_suppress(f_dev, true);
@@ -1077,6 +1084,10 @@ static int _request_firmware_load(struct firmware_priv *fw_priv, bool uevent,
 
 	if (!buf->data && buf->is_paged_buf)
 		retval = -ENOMEM;
+
+        if (buf->fw_id && !strcmp(buf->fw_id, "modem.b07"))
+                pr_err("PIL_DIAG: modem.b07 fallback finished ret=%d aborted=%d size=%zu\n",
+                       retval, is_fw_load_aborted(buf), buf->size);
 
 	device_remove_file(f_dev, &dev_attr_loading);
 err_del_bin_attr:
@@ -1242,6 +1253,8 @@ static int _request_firmware(struct fw_desc *desc)
 	if (ret <= 0) /* error or already assigned */
 		goto out;
 
+        if (!strcmp(desc->name, "modem.b07"))
+                pr_err("PIL_DIAG: modem.b07 filesystem lookup starting\n");
 	ret = 0;
 	timeout = firmware_loading_timeout();
 	if (desc->nowait) {
@@ -1267,6 +1280,8 @@ static int _request_firmware(struct fw_desc *desc)
 	if (!ret)
 		ret = assign_firmware_buf(fw, desc->device, desc->nocache);
 
+        if (!strcmp(desc->name, "modem.b07"))
+                pr_err("PIL_DIAG: modem.b07 request result=%d\n", ret);
 	usermodehelper_read_unlock();
 
  out:
