@@ -934,7 +934,9 @@ static void update_curr_rt(struct rq *rq)
 		return;
 
 	/* Kick cpufreq (see the comment in linux/cpufreq.h). */
-	if (cpu_of(rq) == smp_processor_id())
+	/* The governor's own thread must not request a boost for itself. */
+	if (cpu_of(rq) == smp_processor_id() &&
+	    strncmp(curr->comm, "sugov:", 6))
 		cpufreq_trigger_update(rq->clock);
 
 	delta_exec = rq_clock_task(rq) - curr->se.exec_start;

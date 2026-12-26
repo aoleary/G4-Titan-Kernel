@@ -3379,6 +3379,30 @@ static inline void subtract_blocked_load_contrib(struct cfs_rq *cfs_rq,
 
 static inline u64 cfs_rq_clock_task(struct cfs_rq *cfs_rq);
 
+/*
+ * Report CFS utilisation to cpufreq on a 0..1024 per-CPU scale.
+ *
+ * The larger of the rq busy fraction (not weighted by nice value) and the
+ * queued load (keeps a waking task's history). Not frequency invariant:
+ * arch_scale_freq_invariant() must be false.
+ */
+static void sugov_kick_cfs(struct rq *rq)
+{
+	unsigned long max = 1024;
+	unsigned long busy, load, util;
+
+	if (cpu_of(rq) != smp_processor_id())
+		return;
+
+	busy = div_u64((u64)rq->avg.runnable_avg_sum << 10,
+		       rq->avg.runnable_avg_period + 1);
+	load = min_t(u64, rq->cfs.runnable_load_avg, max);
+	util = min(max_t(unsigned long, busy, load), max);
+
+	cpufreq_update_util(rq->clock,
+			    uclamp_util_with(rq, util, NULL), max);
+}
+
 /* Update a sched_entity's runnable average */
 static inline void update_entity_load_avg(struct sched_entity *se,
 					  int update_cfs_rq)
@@ -3418,28 +3442,8 @@ static inline void update_entity_load_avg(struct sched_entity *se,
 	else
 		subtract_blocked_load_contrib(cfs_rq, -contrib_delta);
 
-	if (cpu == smp_processor_id() && &rq->cfs == cfs_rq) {
-		unsigned long max = rq->max_possible_capacity;
-
-		/*
-		 * There are a few boundary cases this might miss but it should
-		 * get called often enough that that should (hopefully) not be
-		 * a real problem -- added to that it only calls on the local
-		 * CPU, so if we enqueue remotely we'll miss an update, but
-		 * the next tick/schedule should update.
-		 *
-		 * It will not get called when we go idle, because the idle
-		 * thread is a different class (!fair), nor will the utilization
-		 * number include things like RT tasks.
-		 *
-		 * As is, the util number is not freq-invariant (we'd have to
-		 * implement arch_scale_freq_capacity() for that).
-		 *
-		 * See cpu_util().
-		 */
-		cpufreq_update_util(rq->clock,
-				    uclamp_util_with(rq, min(cfs_rq->runnable_load_avg, max), NULL), max);
-	}
+	if (&rq->cfs == cfs_rq)
+		sugov_kick_cfs(rq);
 }
 
 /*
@@ -3561,6 +3565,7 @@ void idle_exit_fair(struct rq *this_rq)
 }
 
 #else
+static inline void sugov_kick_cfs(struct rq *rq) {}
 static inline void update_entity_load_avg(struct sched_entity *se,
 					  int update_cfs_rq) {}
 static inline void update_rq_runnable_avg(struct rq *rq, int runnable) {}
@@ -5054,6 +5059,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		inc_nr_running(rq);
 		inc_rq_hmp_stats(rq, p, 1);
 	}
+	/* Ramp up on wakeup instead of waiting for the next tick. */
+	sugov_kick_cfs(rq);
+
 	hrtick_update(rq);
 }
 
